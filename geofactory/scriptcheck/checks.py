@@ -323,8 +323,13 @@ def check_sentence_length(script: str, max_avg_words: float = 28.0) -> CheckResu
     )
 
 
-def check_cta_filler(script: str, early_words: int = 100) -> CheckResult:
-    """Check for CTA/filler in first ~60 seconds (~150 words)."""
+WORDS_PER_MINUTE = 150
+CTA_WINDOW_SECONDS = 60
+CTA_EARLY_WORDS = WORDS_PER_MINUTE * CTA_WINDOW_SECONDS // 60
+
+
+def check_cta_filler(script: str, early_words: int = CTA_EARLY_WORDS) -> CheckResult:
+    """Check for CTA/filler in the first 60 seconds (150 words at 150 WPM)."""
     words = _split_words(script)
     early_segment = " ".join(words[:early_words]).lower()
     

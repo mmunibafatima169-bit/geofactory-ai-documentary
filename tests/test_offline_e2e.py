@@ -9,6 +9,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+import shutil
+
+from geofactory.core.database import Database
+from geofactory.core.config import FactoryConfig
+from geofactory.core.jobs import create_job
+from geofactory.agents.research_agent import import_ledger_data
+from geofactory.studio.documentary_planner import run_documentary_plan
 
 from geofactory.timeline.models import WordTiming, Cue
 from geofactory.timeline.builder import build_timeline, ScenePlan
@@ -122,6 +129,48 @@ class TestOfflineE2E(unittest.TestCase):
             self.assertIn("id", claim)
             self.assertIn("text", claim)
             self.assertIn("source_ids", claim)
+
+    def test_real_run_documentary_plan_from_fixture(self):
+        """Call run_documentary_plan on the Singapore narration fixture."""
+        temp_dir = tempfile.mkdtemp()
+        try:
+            db_path = Path(temp_dir) / "test.sqlite3"
+            db = Database(db_path)
+            db.initialize()
+            config = FactoryConfig(
+                root=Path(temp_dir),
+                database_path=db_path,
+                output_dir=Path(temp_dir) / "output",
+                ffmpeg="ffmpeg",
+                ffprobe="ffprobe",
+                width=1920,
+                height=1080,
+            )
+            job = create_job(
+                db,
+                "Singapore",
+                "How did Singapore develop?",
+                config.output_dir,
+                idempotency_key="offline-e2e-singapore",
+            )
+            job_id = job["id"]
+            package_dir = Path(job["output_dir"])
+            package_dir.mkdir(parents=True, exist_ok=True)
+
+            fixture_script = Path(__file__).parent / "fixtures" / "singapore_script.md"
+            (package_dir / "script.md").write_text(
+                fixture_script.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            ledger = json.loads(self.fixture_path.read_text(encoding="utf-8"))
+            import_ledger_data(db, job_id, ledger)
+
+            plan = run_documentary_plan(
+                db, job_id, config, 60.0, profile="smoke"
+            )
+            self.assertGreaterEqual(len(plan.scene_manifest.scenes), 2)
+            self.assertGreater(plan.total_narration_words, 0)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
     def test_silent_tts_word_timings_monotonic(self):
         """Verify silent TTS produces monotonic word timings."""

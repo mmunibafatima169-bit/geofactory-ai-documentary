@@ -159,6 +159,13 @@ class TestCheckSentenceLength(unittest.TestCase):
 class TestCheckCTAFiller(unittest.TestCase):
     """Test CTA/filler check."""
 
+    def test_cta_window_is_first_60_seconds(self):
+        """CTA detection uses 150 words for a 60-second window."""
+        script = " ".join(["ordinary"] * 151)
+        script = script[:len(" ".join(["ordinary"] * 150))] + " subscribe now"
+        result = check_cta_filler(script)
+        self.assertEqual(result.details["early_words_checked"], 150)
+
     def test_no_early_cta_passes(self):
         result = check_cta_filler(GOOD_SCRIPT)
         self.assertTrue(result.passed, f"CTA should pass: {result.message}")

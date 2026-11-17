@@ -307,7 +307,7 @@ def create_shorts_plan(
         
         for scene in scenes[start_idx:]:
             scene_dur = scene["end_s"] - scene["start_s"]
-            capped_dur = min(scene_dur, 10.0)  # Cap per scene for Shorts
+            capped_dur = min(scene_dur, 8.0)  # Match per-scene Shorts render cap
             
             if total_dur + capped_dur <= target_duration:
                 window.append(scene)
@@ -320,7 +320,7 @@ def create_shorts_plan(
             else:
                 break
             
-            if total_dur >= target_duration * 0.7:  # At least 70% filled
+            if total_dur >= target_duration * 0.7:
                 break
         
         if window and window_score > best_score:

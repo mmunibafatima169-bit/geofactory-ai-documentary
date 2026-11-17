@@ -120,6 +120,55 @@ class TestShortsWindowSelection(unittest.TestCase):
         import shutil
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
+    def test_independent_oracle_covers_random_contiguous_windows(self):
+        """Compare production selection with a separate exhaustive scorer."""
+        import random
+        rng = random.Random(1234)
+        for case in range(25):
+            scenes = []
+            for i in range(rng.randint(3, 8)):
+                start = i * rng.randint(8, 20)
+                duration = rng.randint(5, 20)
+                scenes.append({
+                    "scene_id": f"sc-{i}",
+                    "start_s": float(start),
+                    "end_s": float(start + duration),
+                    "visual_objective": rng.choice([
+                        "cold_open", "engineering_demo", "archival_footage",
+                        "comparison_montage", "closing_beat", "other",
+                    ]),
+                })
+            manifest = {"scenes": scenes}
+            allocations = {"allocations": {
+                s["scene_id"]: ([{"licence": "CC0"}] if rng.choice([True, False]) else [])
+                for s in scenes
+            }}
+            for target in (30.0, 45.0, 60.0):
+                plan = create_shorts_plan(
+                    manifest=manifest,
+                    allocations=allocations,
+                    db_records=[],
+                    package_dir=self.package_dir,
+                    target_duration=target,
+                )
+                best, _score, _start = brute_force_best_window(
+                    scenes, allocations["allocations"], target
+                )
+                selected_ids = [s["scene_id"] for s in plan.scenes]
+                if best:
+                    independent_ids = [s["scene_id"] for s in best]
+                    # Independent score ties may select a different but equally good
+                    # contiguous window. Compare independent vs selected scores.
+                    selected_score = sum(
+                        calculate_scene_score(s, allocations["allocations"])
+                        for s in plan.scenes
+                    )
+                    independent_score = sum(
+                        calculate_scene_score(s, allocations["allocations"])
+                        for s in best
+                    )
+                    self.assertEqual(selected_score, independent_score)
+
     def test_window_optimality_30s(self):
         """Test that 30s target picks optimal window."""
         plan = create_shorts_plan(
@@ -216,7 +265,7 @@ class TestShortsWindowSelection(unittest.TestCase):
         # The optimal window includes all 5 scenes
         self.assertIn('sc-005', scene_ids, 'closing_beat should be included at 60s')
         
-        # At 45s, closing_beat is NOT included (window starting at sc-001 has higher score)
+        # At 45s, the independent oracle does not include closing_beat.
         plan = create_shorts_plan(
             manifest=SAMPLE_MANIFEST,
             allocations=SAMPLE_ALLOCATIONS,
