@@ -63,6 +63,53 @@ class AssetRightsError(ValueError):
     """Raised when an asset's reuse rights cannot be established."""
 
 
+def _validate_asset_rights(
+    file_path: Path,
+    origin_url: str,
+    creator: str,
+    licence: str,
+    attribution: str,
+    commercial_use: bool,
+    licence_url: str = "",
+    *,
+    allowed_licences: set[str] = ALLOWED_LICENSES,
+) -> Path:
+    """
+    Shared validation for asset rights across all media types.
+    Uses the strict ALLOWED_LICENSES by default (CC0, CC-BY, CC-BY-SA, Public Domain).
+    Returns the resolved path.
+    """
+    if file_path.is_symlink():
+        raise AssetRightsError("Asset must not be a symbolic link.")
+    path = file_path.resolve(strict=True)
+    if not path.is_file():
+        raise AssetRightsError("Asset must be a regular, non-symlink file.")
+    if path.stat().st_size == 0:
+        raise AssetRightsError("Asset file is empty.")
+    if licence not in allowed_licences:
+        raise AssetRightsError(
+            f"Licence {licence!r} is not in the accepted reuse list; unknown rights are rejected."
+        )
+    if not commercial_use:
+        raise AssetRightsError("Asset is not cleared for commercial use.")
+    parsed = urlparse(origin_url)
+    if (
+        parsed.scheme != "https" or not parsed.netloc
+        or parsed.username or parsed.password
+    ):
+        raise AssetRightsError("Asset origin must be a valid HTTPS URL.")
+    if licence_url:
+        parsed_licence = urlparse(licence_url)
+        if (
+            parsed_licence.scheme != "https" or not parsed_licence.netloc
+            or parsed_licence.username or parsed_licence.password
+        ):
+            raise AssetRightsError("Asset licence URL must be a valid HTTPS URL.")
+    if not creator.strip() or not attribution.strip():
+        raise AssetRightsError("Creator and attribution text are required.")
+    return path
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -150,34 +197,14 @@ def register_asset(
     publisher: str = "Owner-provided source",
     licence_url: str = "",
 ) -> str:
-    if file_path.is_symlink():
-        raise AssetRightsError("Asset must not be a symbolic link.")
-    path = file_path.resolve(strict=True)
-    if not path.is_file() or path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}:
+    path = _validate_asset_rights(
+        file_path, origin_url, creator, licence, attribution,
+        commercial_use, licence_url, allowed_licences=ALLOWED_LICENSES
+    )
+    if path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}:
         raise AssetRightsError("Asset must be a regular, non-symlink file.")
     if not _has_image_signature(path):
         raise AssetRightsError("Asset extension and image file signature do not match.")
-    if licence not in ALLOWED_LICENSES:
-        raise AssetRightsError(
-            f"Licence {licence!r} is not in the accepted reuse list; unknown rights are rejected."
-        )
-    if not commercial_use:
-        raise AssetRightsError("Asset is not cleared for commercial use.")
-    parsed = urlparse(origin_url)
-    if (
-        parsed.scheme != "https" or not parsed.netloc
-        or parsed.username or parsed.password
-    ):
-        raise AssetRightsError("Asset origin must be a valid HTTPS URL.")
-    if licence_url:
-        parsed_licence = urlparse(licence_url)
-        if (
-            parsed_licence.scheme != "https" or not parsed_licence.netloc
-            or parsed_licence.username or parsed_licence.password
-        ):
-            raise AssetRightsError("Asset licence URL must be a valid HTTPS URL.")
-    if not creator.strip() or not attribution.strip():
-        raise AssetRightsError("Creator and attribution text are required.")
     asset_id = f"ast-{uuid.uuid4().hex[:12]}"
     with db.connect() as conn:
         conn.execute(
@@ -282,31 +309,14 @@ def register_video_asset(
     licence_url: str = "",
 ) -> str:
     """Register one owner-provided video file after its reuse terms are checked."""
-    if file_path.is_symlink():
-        raise AssetRightsError("Video asset must not be a symbolic link.")
-    path = file_path.resolve(strict=True)
-    if not path.is_file() or path.suffix.lower() not in {".mp4", ".mov", ".mkv", ".webm"}:
+    path = _validate_asset_rights(
+        file_path, origin_url, creator, licence, attribution,
+        commercial_use, licence_url, allowed_licences=ALLOWED_LICENSES
+    )
+    if path.suffix.lower() not in {".mp4", ".mov", ".mkv", ".webm"}:
         raise AssetRightsError("Video must be a non-empty supported video file (MP4, MOV, MKV, WebM).")
     if path.stat().st_size == 0:
         raise AssetRightsError("Video file is empty.")
-    if licence not in ALLOWED_MEDIA_LICENSES:
-        raise AssetRightsError(
-            f"Video licence {licence!r} is not approved; unknown rights are rejected."
-        )
-    if not commercial_use:
-        raise AssetRightsError("Video is not cleared for commercial use.")
-    parsed = urlparse(origin_url)
-    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
-        raise AssetRightsError("Video origin must be a valid HTTPS URL.")
-    if licence_url:
-        parsed_licence = urlparse(licence_url)
-        if (
-            parsed_licence.scheme != "https" or not parsed_licence.netloc
-            or parsed_licence.username or parsed_licence.password
-        ):
-            raise AssetRightsError("Video licence URL must be a valid HTTPS URL.")
-    if not creator.strip() or not attribution.strip():
-        raise AssetRightsError("Video creator and attribution text are required.")
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         raise AssetRightsError("FFprobe is required to validate a video file.")
