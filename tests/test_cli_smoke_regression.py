@@ -13,12 +13,22 @@ class TestCLIRegression(unittest.TestCase):
     """Test that CLI structure is correct after restoration."""
 
     def test_smoke_thumbnail_headline_is_original_and_valid(self):
-        """The smoke call supplies a 2-5 word headline rather than relying on the topic."""
-        source = Path("geofactory/cli.py").read_text(encoding="utf-8")
-        self.assertIn('smoke_headline = "Singapore Geography"', source)
-        smoke_headline = "Singapore Geography"
-        self.assertGreaterEqual(len(smoke_headline.split()), 2)
-        self.assertLessEqual(len(smoke_headline.split()), 5)
+        """The smoke headline function produces a 2-5 word headline from the topic."""
+        from geofactory.cli import _smoke_headline
+        
+        # Test with Singapore
+        headline = _smoke_headline("Singapore")
+        self.assertGreaterEqual(len(headline.split()), 2, f"Headline '{headline}' has < 2 words")
+        self.assertLessEqual(len(headline.split()), 5, f"Headline '{headline}' has > 5 words")
+        
+        # Test with a longer topic
+        headline2 = _smoke_headline("History of Ancient Rome")
+        self.assertGreaterEqual(len(headline2.split()), 2, f"Headline '{headline2}' has < 2 words")
+        self.assertLessEqual(len(headline2.split()), 5, f"Headline '{headline2}' has > 5 words")
+        
+        # Headline should be uppercase
+        self.assertEqual(headline, headline.upper())
+        self.assertEqual(headline2, headline2.upper())
 
     def test_smoke_espeak_backend_is_synthesizable(self):
         """The smoke espeak-ng value is accepted by the real synthesis dispatcher."""
@@ -230,9 +240,17 @@ class TestSmokeAllocationErrorHandling(unittest.TestCase):
             allocations = {"job_id": job["id"], "allocations": {}}
             (package_dir / "asset_allocations.json").write_text(json.dumps(allocations))
 
+            # Create a minimal FactoryConfig for validation
+            from geofactory.core.config import FactoryConfig
+            config = FactoryConfig(
+                root=tmp_path,
+                database_path=str(tmp_path / "test.db"),
+                output_dir=str(tmp_path / "output"),
+            )
+            
             with self.assertRaises(ValueError) as cm:
-                validate_smoke_allocations(package_dir)
-            self.assertIn("No allocation for scenes", str(cm.exception))
+                validate_smoke_allocations(package_dir, [], config)
+            self.assertIn("No valid asset or map scene for scenes", str(cm.exception))
 
     def test_smoke_plan_documentary_not_pass_on_register_failure(self):
         """If register_asset fails, plan_documentary stage should NOT be PASS."""

@@ -41,7 +41,10 @@ from geofactory.studio.documentary_planner import run_documentary_plan, validate
 from geofactory.media.thumbnail_maker import make_thumbnail
 from geofactory.media.thumbnail_engine import generate_thumbnail_concepts
 from geofactory.media.video_editor import RenderError, render_video
-from geofactory.media.documentary_renderer import render_documentary_from_plan, DocumentaryRenderError
+from geofactory.media.documentary_renderer import (
+    render_documentary_from_plan, DocumentaryRenderError,
+    load_asset_records, validate_asset_record, ALLOWED_MEDIA_LICENSES,
+)
 from geofactory.media.shorts_generator import generate_shorts_from_documentary, ShortsRenderError
 from geofactory.pipeline.orchestrator import run_pipeline_from_cli, PipelineError
 from geofactory.media.remotion_renderer import render_documentary_remotion, RemotionRendererError
@@ -419,8 +422,41 @@ def _validate_narration_package(package: Path, config: FactoryConfig) -> None:
         raise ValueError("Narration duration no longer matches its generation manifest.")
 
 
-def validate_smoke_allocations(package: Path) -> dict[str, list[dict]]:
-    """Validate smoke plan files using the production allocation/manifest shape."""
+def _smoke_headline(topic: str) -> str:
+    """Generate a 2-5 word headline for smoke test thumbnails.
+    
+    This is a testable function that extracts key terms from the topic
+    to create a concise, original headline.
+    """
+    import re
+    STOP_WORDS = {"the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for",
+                  "of", "with", "by", "from", "as", "is", "was", "are", "were", "been",
+                  "be", "has", "have", "had", "do", "does", "did", "will", "would",
+                  "could", "should", "may", "might", "must", "can", "shall", "about",
+                  "how", "what", "when", "where", "why", "who", "which", "that", "this"}
+    tokens = re.findall(r"[A-Za-z0-9'-]+", topic)
+    words = [
+        token for token in tokens
+        if token.casefold() not in STOP_WORDS and len(token) > 1
+    ][:5]
+    # If no words after stop-word filtering, use the topic words directly
+    if len(words) < 2:
+        words = [token for token in tokens if len(token) > 1][:5]
+    if len(words) < 2:
+        words = topic.split()[:5]
+    # Ensure at least 2 words by adding a descriptive term if needed
+    if len(words) < 2:
+        words.append("Geography")
+    return " ".join(words[:5]).upper()
+
+
+def validate_smoke_allocations(package: Path, db_records: list[dict], config: FactoryConfig) -> dict[str, list[dict]]:
+    """Validate smoke plan files using the PRODUCTION allocation/manifest validation.
+    
+    This uses the same logic as documentary_renderer.render_documentary_from_plan:
+    - load_asset_records to build lookup by resolved path
+    - validate_asset_record to check licence, commercial_use, attribution, hash
+    """
     manifest_path = package / "scene_manifest.json"
     allocations_path = package / "asset_allocations.json"
     if not manifest_path.is_file():
@@ -434,27 +470,66 @@ def validate_smoke_allocations(package: Path) -> dict[str, list[dict]]:
     if not isinstance(allocation_map, dict):
         raise ValueError("Asset allocations must contain an allocations object")
 
+    # Build records_by_path using production function
+    records_by_path = load_asset_records(Path("."), db_records)
+
     missing = []
+    validation_errors = []
     for scene in manifest.get("scenes", []):
         scene_id = scene.get("scene_id")
         candidates = allocation_map.get(scene_id)
         if not isinstance(candidates, list) or not candidates:
             missing.append(scene_id)
+            validation_errors.append({
+                "scene_id": scene_id,
+                "error": "No candidates in allocation",
+                "error_kind": "data_error"
+            })
             continue
+        
         valid_candidate = False
         for candidate in candidates:
             if not isinstance(candidate, dict):
                 continue
             local_path = candidate.get("local_path")
-            if isinstance(local_path, str) and Path(local_path).is_file():
+            if not isinstance(local_path, str):
+                validation_errors.append({
+                    "scene_id": scene_id,
+                    "error": "Candidate missing local_path",
+                    "error_kind": "data_error"
+                })
+                continue
+            resolved = str(Path(local_path).resolve())
+            if resolved not in records_by_path:
+                validation_errors.append({
+                    "scene_id": scene_id,
+                    "candidate_path": local_path,
+                    "error": f"Asset not registered in DB: {resolved}",
+                    "error_kind": "data_error"
+                })
+                continue
+            record = records_by_path[resolved]
+            try:
+                validate_asset_record(record, config)
                 valid_candidate = True
                 break
+            except DocumentaryRenderError as e:
+                validation_errors.append({
+                    "scene_id": scene_id,
+                    "candidate_path": local_path,
+                    "error": str(e),
+                    "error_kind": "code_error"
+                })
+                continue
         if not valid_candidate:
             missing.append(scene_id)
 
     if missing:
-        raise ValueError("No allocation for scenes: " + ", ".join(str(x) for x in missing))
-    return allocation_map
+        error_msg = "No valid asset or map scene for scenes: " + ", ".join(str(x) for x in missing)
+        raise ValueError(error_msg)
+    
+    # Return allocation map with validation details for debugging
+    return {"allocations": allocation_map, "validation_errors": validation_errors}
 
 
 def _package_map_scenes(package: Path) -> list[Path]:
@@ -523,6 +598,9 @@ def _cmd_smoke(args, config) -> int:
         "overall_status": "UNKNOWN",
         "error": None
     }
+    
+    # Store commons assets metadata for use in plan_documentary stage
+    commons_assets_data = None
     
     def classify_error(exc: Exception) -> str:
         """Classify exception into error_kind."""
@@ -678,9 +756,10 @@ def _cmd_smoke(args, config) -> int:
     else:
         try:
             from geofactory.media.asset_manager import search_and_download_commons
-            assets = search_and_download_commons(db, actual_job_id, args.topic, out_dir / "assets", limit=3, max_downloads=2)
-            record_stage("commons_assets", "PASS", {"assets_downloaded": len(assets)})
-            print(f"  PASS: Downloaded {len(assets)} assets")
+            assets_result = search_and_download_commons(db, actual_job_id, args.topic, out_dir / "assets", limit=3, max_downloads=2)
+            commons_assets_data = assets_result.get("assets", [])
+            record_stage("commons_assets", "PASS", {"assets_downloaded": len(commons_assets_data)})
+            print(f"  PASS: Downloaded {len(commons_assets_data)} assets")
         except Exception as e:
             fail_stage("commons_assets", e)
             print(f"  FAIL: {e}")
@@ -718,7 +797,7 @@ def _cmd_smoke(args, config) -> int:
     # STAGE 5: Thumbnail Build (requires PIL)
     print("\n--- Stage 5: Thumbnail Build ---")
     try:
-        smoke_headline = "Singapore Geography"
+        smoke_headline = _smoke_headline(args.topic)
         concepts = generate_thumbnail_concepts(
             args.topic,
             "SGP",
@@ -811,23 +890,6 @@ def _cmd_smoke(args, config) -> int:
             from geofactory.media.asset_manager import register_asset, register_video_asset
             from geofactory.media.map_animation_engine import QUALIFICATION as MAP_QUALIFICATION
 
-            downloaded_assets = sorted((out_dir / "assets").glob("*.jpg"))
-            registered_assets = []
-            for index, asset_path in enumerate(downloaded_assets, start=1):
-                asset_id = register_asset(
-                    db,
-                    actual_job_id,
-                    asset_path,
-                    "https://commons.wikimedia.org/",
-                    "Wikimedia Commons contributor",
-                    "CC-BY-4.0",
-                    "Wikimedia Commons contributor",
-                    True,
-                    title=f"Smoke Commons asset {index}",
-                    licence_url="https://creativecommons.org/licenses/by/4.0/",
-                )
-                registered_assets.append(asset_path.resolve())
-
             map_output = out_dir / "map_zoom.mp4"
             map_package_path = None
             map_manifest = None
@@ -879,6 +941,56 @@ def _cmd_smoke(args, config) -> int:
                 )
 
             allocations = {"job_id": actual_job_id, "allocations": {}}
+            
+            # Use real Commons asset metadata if available, otherwise use offline mock data
+            if commons_assets_data is None or len(commons_assets_data) == 0:
+                if args.offline:
+                    # Provide mock Commons asset metadata for offline mode
+                    commons_assets_data = [
+                        {
+                            "title": "Singapore skyline",
+                            "origin_url": "https://commons.wikimedia.org/wiki/File:Singapore_skyline.jpg",
+                            "creator": "Wikimedia Commons contributor",
+                            "licence": "CC-BY-4.0",
+                            "licence_url": "https://creativecommons.org/licenses/by/4.0/",
+                        },
+                        {
+                            "title": "Singapore port",
+                            "origin_url": "https://commons.wikimedia.org/wiki/File:Singapore_port.jpg",
+                            "creator": "Wikimedia Commons contributor",
+                            "licence": "CC-BY-SA-4.0",
+                            "licence_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+                        },
+                    ]
+                    # Create dummy asset files for registration
+                    registered_assets = []
+                    for index, asset_meta in enumerate(commons_assets_data, start=1):
+                        dummy_path = out_dir / "assets" / f"dummy_{index}.jpg"
+                        dummy_path.parent.mkdir(parents=True, exist_ok=True)
+                        if not dummy_path.exists():
+                            # Create a minimal valid JPEG (1x1 pixel red) without PIL
+                            # JPEG SOI marker + APP0 + DQT + SOF0 + DHT + SOS + EOI
+                                                        # Create a minimal valid JPEG (1x1 pixel) without PIL
+                            # Using base64 encoded 1x1 JPEG
+                            import base64
+                            jpeg_b64 = "/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/2wBDAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAn/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAAAAX/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwA/AB//2Q=="
+                            dummy_path.write_bytes(base64.b64decode(jpeg_b64))
+                        asset_id = register_asset(
+                            db,
+                            actual_job_id,
+                            dummy_path,
+                            asset_meta["origin_url"],
+                            asset_meta["creator"],
+                            asset_meta["licence"],
+                            asset_meta["creator"],
+                            True,
+                            title=asset_meta["title"],
+                            licence_url=asset_meta["licence_url"],
+                        )
+                        registered_assets.append(dummy_path.resolve())
+                else:
+                    raise RuntimeError("No Commons assets available for allocation - commons_assets stage must run first")
+            
             for scene in plan_result.scene_manifest.scenes:
                 candidates = []
                 if scene.visual_objective in (
@@ -899,21 +1011,29 @@ def _cmd_smoke(args, config) -> int:
                         "accessed_at": "",
                         "local_path": str(map_package_path.resolve()),
                     })
-                elif registered_assets:
+                elif commons_assets_data:
+                    # Use real metadata from the Commons assets downloaded in stage 3
+                    asset_record = commons_assets_data[len(allocations["allocations"]) % len(commons_assets_data)]
                     asset_path = registered_assets[len(allocations["allocations"]) % len(registered_assets)]
                     candidates.append({
                         "asset_id": f"smoke-commons-{len(allocations['allocations']) + 1}",
-                        "title": "Smoke Wikimedia Commons image",
+                        "title": f"Smoke Commons: {asset_record.get('title', 'image')}",
                         "description": "Downloaded Commons asset for smoke rendering",
                         "media_type": "image",
-                        "source_page": "https://commons.wikimedia.org/",
-                        "download_url": "https://commons.wikimedia.org/",
-                        "creator": "Wikimedia Commons contributor",
-                        "licence": "CC-BY-4.0",
-                        "licence_url": "https://creativecommons.org/licenses/by/4.0/",
+                        "source_page": asset_record.get("origin_url", "https://commons.wikimedia.org/"),
+                        "download_url": asset_record.get("origin_url", "https://commons.wikimedia.org/"),
+                        "creator": asset_record.get("creator", "Wikimedia Commons contributor"),
+                        "licence": asset_record.get("licence", ""),
+                        "licence_url": asset_record.get("licence_url", ""),
                         "accessed_at": "",
                         "local_path": str(asset_path),
                     })
+                    # Verify we have real licence data
+                    if not asset_record.get("licence") or not asset_record.get("licence_url"):
+                        raise RuntimeError(f"Commons asset missing licence data: {asset_record.get('title', 'unknown')}")
+                else:
+                    # No assets available for this scene type
+                    pass
 
                 if not candidates:
                     continue
@@ -925,7 +1045,12 @@ def _cmd_smoke(args, config) -> int:
             )
             # Validate allocations using production validator (not just file existence)
             if allocations["allocations"]:
-                validate_smoke_allocations(package_dir)
+                # Get all asset records for this job from DB
+                with db.connect() as conn:
+                    db_records = [dict(row) for row in conn.execute(
+                        "SELECT * FROM assets WHERE job_id = ?", (actual_job_id,)
+                    )]
+                validate_smoke_allocations(package_dir, db_records, smoke_config)
             plan_result.asset_allocations = {
                 scene_id: candidates
                 for scene_id, candidates in allocations["allocations"].items()
@@ -1040,8 +1165,17 @@ def _cmd_smoke(args, config) -> int:
     # Finalize
     summary["end_time"] = time.time()
     summary["final_output"] = str(final_video) if final_video.exists() else None
+    # Check if any stage was skipped due to offline mode
+    offline_skipped = any(
+        stage.get("error", {}).get("error_kind") == "skipped_offline"
+        for stage in summary["stages"].values()
+        if isinstance(stage.get("error"), dict)
+    )
     if summary["overall_status"] != "FAIL":
-        summary["overall_status"] = "PASS"
+        if offline_skipped:
+            summary["overall_status"] = "PASS_WITH_SKIPS (offline)"
+        else:
+            summary["overall_status"] = "PASS"
     
     # Write summary
     summary_path = out_dir / "summary.json"
