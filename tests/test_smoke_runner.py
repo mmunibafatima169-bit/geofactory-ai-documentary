@@ -156,6 +156,7 @@ class SmokeAllocationValidationTests(unittest.TestCase):
 
     def test_smoke_package_accepts_every_allocated_scene(self):
         from geofactory.cli import validate_smoke_allocations
+        from geofactory.core.config import FactoryConfig
 
         with tempfile.TemporaryDirectory() as tmpdir:
             package = Path(tmpdir)
@@ -173,11 +174,57 @@ class SmokeAllocationValidationTests(unittest.TestCase):
             }
             self._write_package(package, allocations)
 
-            result = validate_smoke_allocations(package)
-            self.assertEqual(set(result), {"sc-001", "sc-002"})
+            # Create minimal config and db_records
+            config = FactoryConfig(
+                root=package,
+                database_path=str(package / "test.db"),
+                output_dir=str(package),
+                ffmpeg="ffmpeg",
+                ffprobe="ffprobe",
+                width=1920,
+                height=1080,
+            )
+            db_records = [
+                {
+                    "id": "ast-map",
+                    "job_id": "smoke-test",
+                    "title": "map",
+                    "publisher": "Natural Earth",
+                    "path": str(map_path.resolve()),
+                    "origin_url": "https://www.naturalearthdata.com/",
+                    "creator": "Natural Earth",
+                    "licence": "Public Domain",
+                    "licence_url": "https://creativecommons.org/publicdomain/mark/1.0/",
+                    "attribution": "Natural Earth, Public Domain",
+                    "commercial_use": 1,
+                    "file_sha256": "0e565bf879691678e363ed391211f21da254bfa8635bef18b09fd58bd144e163",
+                    "retrieved_at": "2024-01-01T00:00:00",
+                    "media_type": "video",
+                },
+                {
+                    "id": "ast-commons",
+                    "job_id": "smoke-test",
+                    "title": "commons",
+                    "publisher": "Wikimedia Commons",
+                    "path": str(image_path.resolve()),
+                    "origin_url": "https://commons.wikimedia.org/",
+                    "creator": "Test Creator",
+                    "licence": "CC-BY-4.0",
+                    "licence_url": "https://creativecommons.org/licenses/by/4.0/",
+                    "attribution": "Test Creator, CC-BY-4.0",
+                    "commercial_use": 1,
+                    "file_sha256": "5dd2a26b4e1155cd1dadba7ede91ca1a9e0ff3594f060c9591ab25111a9b4e0f",
+                    "retrieved_at": "2024-01-01T00:00:00",
+                    "media_type": "image",
+                },
+            ]
+            result = validate_smoke_allocations(package, db_records, config)
+            self.assertIn("allocations", result)
+            self.assertEqual(set(result["allocations"].keys()), {"sc-001", "sc-002"})
 
     def test_smoke_package_rejects_scene_without_allocation(self):
         from geofactory.cli import validate_smoke_allocations
+        from geofactory.core.config import FactoryConfig
 
         with tempfile.TemporaryDirectory() as tmpdir:
             package = Path(tmpdir)
@@ -189,8 +236,20 @@ class SmokeAllocationValidationTests(unittest.TestCase):
             }
             self._write_package(package, allocations)
 
-            with self.assertRaisesRegex(ValueError, "No allocation for scenes: sc-002"):
-                validate_smoke_allocations(package)
+            # Create minimal config and db_records (empty - sc-002 has no allocation)
+            config = FactoryConfig(
+                root=package,
+                database_path=str(package / "test.db"),
+                output_dir=str(package),
+                ffmpeg="ffmpeg",
+                ffprobe="ffprobe",
+                width=1920,
+                height=1080,
+            )
+            db_records = []
+
+            with self.assertRaisesRegex(ValueError, "No valid asset or map scene for scenes: sc-001, sc-002"):
+                validate_smoke_allocations(package, db_records, config)
 
 
 class SmokeNarrationPackageTests(unittest.TestCase):
