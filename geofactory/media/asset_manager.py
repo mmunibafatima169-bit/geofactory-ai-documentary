@@ -698,8 +698,11 @@ def search_and_download_commons(
         creator = (
             _extract_metadata(info, "Artist")
             or _extract_metadata(info, "Creator")
-            or "Not stated in Commons metadata"
+            or None
         )
+        if not creator or not creator.strip():
+            rejected.append({"title": title, "reason": "Commons record has no creator/artist metadata."})
+            continue
         origin_url = info.get("descriptionurl")
         download_url = info.get("thumburl") or info.get("url")
         if not isinstance(origin_url, str) or not isinstance(download_url, str):

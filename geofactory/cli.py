@@ -950,14 +950,14 @@ def _cmd_smoke(args, config) -> int:
                         {
                             "title": "Singapore skyline",
                             "origin_url": "https://commons.wikimedia.org/wiki/File:Singapore_skyline.jpg",
-                            "creator": "Wikimedia Commons contributor",
+                            "creator": "OFFLINE FIXTURE (not a real creator)",
                             "licence": "CC-BY-4.0",
                             "licence_url": "https://creativecommons.org/licenses/by/4.0/",
                         },
                         {
                             "title": "Singapore port",
                             "origin_url": "https://commons.wikimedia.org/wiki/File:Singapore_port.jpg",
-                            "creator": "Wikimedia Commons contributor",
+                            "creator": "OFFLINE FIXTURE (not a real creator)",
                             "licence": "CC-BY-SA-4.0",
                             "licence_url": "https://creativecommons.org/licenses/by-sa/4.0/",
                         },
@@ -1015,6 +1015,16 @@ def _cmd_smoke(args, config) -> int:
                     # Use real metadata from the Commons assets downloaded in stage 3
                     asset_record = commons_assets_data[len(allocations["allocations"]) % len(commons_assets_data)]
                     asset_path = registered_assets[len(allocations["allocations"]) % len(registered_assets)]
+                    # Fail if creator or licence is missing (no invented defaults)
+                    creator = asset_record.get("creator")
+                    licence = asset_record.get("licence")
+                    licence_url = asset_record.get("licence_url")
+                    if not creator or not creator.strip():
+                        raise RuntimeError(f"Commons asset missing creator: {asset_record.get('title', 'unknown')}")
+                    if not licence or not licence.strip():
+                        raise RuntimeError(f"Commons asset missing licence: {asset_record.get('title', 'unknown')}")
+                    if not licence_url or not licence_url.strip():
+                        raise RuntimeError(f"Commons asset missing licence_url: {asset_record.get('title', 'unknown')}")
                     candidates.append({
                         "asset_id": f"smoke-commons-{len(allocations['allocations']) + 1}",
                         "title": f"Smoke Commons: {asset_record.get('title', 'image')}",
@@ -1022,15 +1032,12 @@ def _cmd_smoke(args, config) -> int:
                         "media_type": "image",
                         "source_page": asset_record.get("origin_url", "https://commons.wikimedia.org/"),
                         "download_url": asset_record.get("origin_url", "https://commons.wikimedia.org/"),
-                        "creator": asset_record.get("creator", "Wikimedia Commons contributor"),
-                        "licence": asset_record.get("licence", ""),
-                        "licence_url": asset_record.get("licence_url", ""),
+                        "creator": creator,
+                        "licence": licence,
+                        "licence_url": licence_url,
                         "accessed_at": "",
                         "local_path": str(asset_path),
                     })
-                    # Verify we have real licence data
-                    if not asset_record.get("licence") or not asset_record.get("licence_url"):
-                        raise RuntimeError(f"Commons asset missing licence data: {asset_record.get('title', 'unknown')}")
                 else:
                     # No assets available for this scene type
                     pass
