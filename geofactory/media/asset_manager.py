@@ -199,7 +199,7 @@ def register_asset(
 ) -> str:
     path = _validate_asset_rights(
         file_path, origin_url, creator, licence, attribution,
-        commercial_use, licence_url, allowed_licences=ALLOWED_LICENSES
+        commercial_use, licence_url, allowed_licences=ALLOWED_MEDIA_LICENSES
     )
     if path.suffix.lower() not in {".jpg", ".jpeg", ".png", ".webp", ".bmp"}:
         raise AssetRightsError("Asset must be a regular, non-symlink file.")
@@ -311,7 +311,7 @@ def register_video_asset(
     """Register one owner-provided video file after its reuse terms are checked."""
     path = _validate_asset_rights(
         file_path, origin_url, creator, licence, attribution,
-        commercial_use, licence_url, allowed_licences=ALLOWED_LICENSES
+        commercial_use, licence_url, allowed_licences=ALLOWED_MEDIA_LICENSES
     )
     if path.suffix.lower() not in {".mp4", ".mov", ".mkv", ".webm"}:
         raise AssetRightsError("Video must be a non-empty supported video file (MP4, MOV, MKV, WebM).")

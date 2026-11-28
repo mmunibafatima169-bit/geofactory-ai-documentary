@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,7 +26,6 @@ class TestRegisterVideoAssetRights(unittest.TestCase):
         self.job_id = job["id"]
         # Create a minimal valid MP4 using ffmpeg lavfi (synthetic)
         self.video_path = Path(tempfile.mkdtemp()) / "test.mp4"
-        import subprocess
         result = subprocess.run([
             "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
             "-i", "color=c=blue:s=320x180:r=30", "-t", "1",
@@ -34,7 +35,6 @@ class TestRegisterVideoAssetRights(unittest.TestCase):
             self.skipTest(f"ffmpeg not available: {result.stderr}")
 
     def tearDown(self) -> None:
-        import shutil
         if self.video_path.exists():
             self.video_path.unlink()
         if self.video_path.parent.exists():
@@ -42,23 +42,31 @@ class TestRegisterVideoAssetRights(unittest.TestCase):
         if self.db_dir.exists():
             shutil.rmtree(self.db_dir, ignore_errors=True)
 
-    def test_disallowed_licence_rejected(self) -> None:
-        """Pexels/Pixabay licences should be rejected (only ALLOWED_LICENSES allowed)."""
-        with self.assertRaises(AssetRightsError) as cm:
-            register_video_asset(
-                self.db, self.job_id, self.video_path,
-                "https://example.invalid/video", "Test Creator",
-                "Pexels License", "Test attribution", True,
-            )
-        self.assertIn("not in the accepted reuse list", str(cm.exception))
+    def test_pexels_licence_accepted(self) -> None:
+        """Pexels License should be accepted (in ALLOWED_MEDIA_LICENSES for video)."""
+        asset_id = register_video_asset(
+            self.db, self.job_id, self.video_path,
+            "https://www.pexels.com/video/12345", "Pexels Creator",
+            "Pexels License", "Pexels Creator, Pexels License", True,
+        )
+        self.assertTrue(asset_id.startswith("ast-"))
 
-    def test_pixabay_licence_rejected(self) -> None:
-        """Pixabay Content License should be rejected."""
+    def test_pixabay_licence_accepted(self) -> None:
+        """Pixabay Content License should be accepted (in ALLOWED_MEDIA_LICENSES for video)."""
+        asset_id = register_video_asset(
+            self.db, self.job_id, self.video_path,
+            "https://www.pixabay.com/video/12345", "Pixabay Creator",
+            "Pixabay Content License", "Pixabay Creator, Pixabay Content License", True,
+        )
+        self.assertTrue(asset_id.startswith("ast-"))
+
+    def test_unknown_licence_rejected(self) -> None:
+        """Unknown licence should be rejected for video."""
         with self.assertRaises(AssetRightsError) as cm:
             register_video_asset(
                 self.db, self.job_id, self.video_path,
-                "https://example.invalid/video", "Test Creator",
-                "Pixabay Content License", "Test attribution", True,
+                "https://example.com/video", "Creator",
+                "Unknown Licence", "Creator, Unknown Licence", True,
             )
         self.assertIn("not in the accepted reuse list", str(cm.exception))
 
@@ -92,7 +100,6 @@ class TestRegisterVideoAssetRights(unittest.TestCase):
 
     def test_empty_file_rejected(self) -> None:
         """Empty file should be rejected."""
-        import tempfile
         empty_path = Path(tempfile.mkdtemp()) / "empty.mp4"
         empty_path.write_bytes(b"")
         try:
@@ -104,7 +111,6 @@ class TestRegisterVideoAssetRights(unittest.TestCase):
                 )
             self.assertIn("empty", str(cm.exception).lower())
         finally:
-            import shutil
             shutil.rmtree(empty_path.parent, ignore_errors=True)
 
     def test_missing_source_url_rejected(self) -> None:
@@ -164,7 +170,6 @@ class TestRegisterVideoAssetRights(unittest.TestCase):
 
     def test_symlink_rejected(self) -> None:
         """Symlinks should be rejected."""
-        import tempfile
         link_dir = Path(tempfile.mkdtemp())
         link_path = link_dir / "link.mp4"
         link_path.symlink_to(self.video_path)
@@ -177,7 +182,6 @@ class TestRegisterVideoAssetRights(unittest.TestCase):
                 )
             self.assertIn("symbolic link", str(cm.exception))
         finally:
-            import shutil
             shutil.rmtree(link_dir, ignore_errors=True)
 
 
