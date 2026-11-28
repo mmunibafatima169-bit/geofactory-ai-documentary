@@ -579,7 +579,7 @@ def _cmd_smoke(args, config) -> int:
     from geofactory.media.thumbnail_engine import generate_thumbnail_concepts
     from geofactory.media.tts_engine import synthesize, write_text_only_narration, audio_duration_seconds
     from geofactory.quality.qa_engine import run_qa
-    from geofactory.studio.documentary_planner import run_documentary_plan
+    from geofactory.studio.documentary_planner import run_documentary_plan, validate_documentary_plan
     from geofactory.core.config import FactoryConfig
     from geofactory.core.jobs import create_job
     
@@ -601,6 +601,9 @@ def _cmd_smoke(args, config) -> int:
     
     # Store commons assets metadata for use in plan_documentary stage
     commons_assets_data = None
+    
+    # Store validation errors for debugging on render/shorts failure
+    allocation_validation_errors = []
     
     def classify_error(exc: Exception) -> str:
         """Classify exception into error_kind."""
@@ -647,7 +650,7 @@ def _cmd_smoke(args, config) -> int:
         if status == "FAIL":
             summary["overall_status"] = "FAIL"
     
-    def fail_stage(name, exc):
+    def fail_stage(name, exc, details=None):
         import traceback
         error_info = {
             "type": type(exc).__name__,
@@ -655,6 +658,8 @@ def _cmd_smoke(args, config) -> int:
             "traceback": traceback.format_exc(),
             "error_kind": classify_error(exc)
         }
+        if details:
+            error_info["details"] = details
         record_stage(name, "FAIL", error=error_info)
         print(f"STAGE {name}: FAILED - {exc}")
         return False
@@ -833,6 +838,8 @@ def _cmd_smoke(args, config) -> int:
 
     # STAGE 6: eSpeak Narrate
     print("\n--- Stage 6: eSpeak Narrate ---")
+    # Initialize narration_minutes with fallback to args.seconds (in minutes, minimum 1)
+    narration_minutes = max(1, args.seconds // 60) if args.seconds >= 60 else 1
     try:
         job = get_job(db, actual_job_id)
         package_dir = Path(job["output_dir"])
@@ -864,7 +871,12 @@ def _cmd_smoke(args, config) -> int:
             duration = audio_duration_seconds(narration_wav, smoke_config.ffprobe)
             if duration <= 0:
                 raise RuntimeError("Narration WAV has no positive duration")
-            record_stage("espeak_narrate", "PASS", {"wav": str(narration_wav), "duration_s": duration, "srt": str(subtitles_path)})
+            # Smoke-only: derive plan target duration from actual narration length
+            # Round up to whole minutes, minimum 1 minute
+            import math
+            narration_minutes = max(1, math.ceil(duration / 60))
+            print(f"  Narration duration: {duration:.1f}s -> plan target: {narration_minutes} min")
+            record_stage("espeak_narrate", "PASS", {"wav": str(narration_wav), "duration_s": duration, "srt": str(subtitles_path), "plan_target_minutes": narration_minutes})
             print(f"  PASS: Narration synthesized from script ({duration:.1f}s)")
     except Exception as e:
         fail_stage("espeak_narrate", e)
@@ -872,7 +884,9 @@ def _cmd_smoke(args, config) -> int:
     # STAGE 7: Plan Documentary
     print("\n--- Stage 7: Plan Documentary ---")
     try:
-        plan_result = run_documentary_plan(db, actual_job_id, smoke_config, target_duration_s=args.seconds, profile="smoke")
+        # Use narration-derived target duration for smoke, not args.seconds
+        plan_target_s = narration_minutes * 60
+        plan_result = run_documentary_plan(db, actual_job_id, smoke_config, target_duration_s=plan_target_s, profile="smoke")
         narration_words = plan_result.total_narration_words
         scenes = len(plan_result.scene_manifest.scenes)
         warnings = validate_documentary_plan(plan_result, profile="smoke")
@@ -1057,7 +1071,8 @@ def _cmd_smoke(args, config) -> int:
                     db_records = [dict(row) for row in conn.execute(
                         "SELECT * FROM assets WHERE job_id = ?", (actual_job_id,)
                     )]
-                validate_smoke_allocations(package_dir, db_records, smoke_config)
+                validation_result = validate_smoke_allocations(package_dir, db_records, smoke_config)
+                allocation_validation_errors = validation_result.get("validation_errors", [])
             plan_result.asset_allocations = {
                 scene_id: candidates
                 for scene_id, candidates in allocations["allocations"].items()
@@ -1098,7 +1113,9 @@ def _cmd_smoke(args, config) -> int:
             else:
                 fail_stage("render_documentary", RuntimeError("Output not created"))
         except Exception as e:
-            fail_stage("render_documentary", e)
+            # Include per-scene rejection reasons from allocation validation
+            error_details = {"allocation_validation_errors": allocation_validation_errors} if allocation_validation_errors else {}
+            fail_stage("render_documentary", e, details=error_details)
     
     # STAGE 9: QA
     print("\n--- Stage 9: QA ---")
@@ -1130,48 +1147,64 @@ def _cmd_smoke(args, config) -> int:
             else:
                 fail_stage("shorts", RuntimeError("Shorts output not created"))
         except Exception as e:
-            fail_stage("shorts", e)
+            # Include per-scene rejection reasons from allocation validation
+            error_details = {"allocation_validation_errors": allocation_validation_errors} if allocation_validation_errors else {}
+            fail_stage("shorts", e, details=error_details)
     
-    # STAGE 11: FFprobe final output
+    # STAGE 11: FFprobe Validation
     print("\n--- Stage 11: FFprobe Validation ---")
-    final_video = out_dir / "final.mp4"
-    if final_video.exists():
-        try:
-            ffprobe = shutil.which("ffprobe")
-            if ffprobe:
-                result = subprocess.run(
-                    [ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(final_video)],
-                    capture_output=True, text=True, timeout=30, check=True
-                )
-                ffprobe_data = json.loads(result.stdout)
-                summary["ffprobe"] = ffprobe_data
-                fmt = ffprobe_data.get("format", {})
-                duration = float(fmt.get("duration", 0))
-                streams = ffprobe_data.get("streams", [])
-                stream_types = {stream.get("codec_type") for stream in streams}
-                if duration <= 0:
-                    fail_stage("ffprobe", RuntimeError("Final MP4 duration is not positive"))
-                elif "video" not in stream_types or "audio" not in stream_types:
-                    fail_stage("ffprobe", RuntimeError("Final MP4 must contain video and audio streams"))
+    ffprobe_results = {}
+    all_passed = True
+    for video_name, video_path in [("final.mp4", out_dir / "final.mp4"), ("shorts.mp4", out_dir / "shorts.mp4")]:
+        if video_path.exists():
+            try:
+                ffprobe = shutil.which("ffprobe")
+                if ffprobe:
+                    result = subprocess.run(
+                        [ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(video_path)],
+                        capture_output=True, text=True, timeout=30, check=True
+                    )
+                    ffprobe_data = json.loads(result.stdout)
+                    ffprobe_results[video_name] = ffprobe_data
+                    fmt = ffprobe_data.get("format", {})
+                    duration = float(fmt.get("duration", 0))
+                    streams = ffprobe_data.get("streams", [])
+                    stream_types = {stream.get("codec_type") for stream in streams}
+                    if duration <= 0:
+                        all_passed = False
+                        fail_stage("ffprobe", RuntimeError(f"{video_name} duration is not positive"))
+                    elif "video" not in stream_types or "audio" not in stream_types:
+                        all_passed = False
+                        fail_stage("ffprobe", RuntimeError(f"{video_name} must contain video and audio streams"))
+                    else:
+                        print(f"  PASS: {video_name} FFprobe validation complete")
+                    print(f"    Duration: {duration:.3f}s")
+                    for stream in streams:
+                        if stream.get("codec_type") == "video":
+                            print(f"    Video: {stream.get('width')}x{stream.get('height')} {stream.get('codec_name')}")
+                        elif stream.get("codec_type") == "audio":
+                            print(f"    Audio: {stream.get('codec_name')} {stream.get('sample_rate')}Hz")
                 else:
-                    record_stage("ffprobe", "PASS", {"format": fmt, "streams": streams})
-                    print("  PASS: FFprobe validation complete")
-                print(f"    Duration: {duration:.3f}s")
-                for stream in streams:
-                    if stream.get("codec_type") == "video":
-                        print(f"    Video: {stream.get('width')}x{stream.get('height')} {stream.get('codec_name')}")
-                    elif stream.get("codec_type") == "audio":
-                        print(f"    Audio: {stream.get('codec_name')} {stream.get('sample_rate')}Hz")
+                    record_stage("ffprobe", "SKIP", details={"reason": "ffprobe not available"})
+            except Exception as e:
+                all_passed = False
+                fail_stage("ffprobe", e)
+        else:
+            # If render/shorts stage passed but file is missing, that's a failure
+            stage_name = "render_documentary" if video_name == "final.mp4" else "shorts"
+            if summary["stages"].get(stage_name, {}).get("status") == "PASS":
+                all_passed = False
+                fail_stage("ffprobe", RuntimeError(f"{video_name} missing but {stage_name} reported PASS"))
             else:
-                record_stage("ffprobe", "SKIP", details={"reason": "ffprobe not available"})
-        except Exception as e:
-            fail_stage("ffprobe", e)
-    else:
-        record_stage("ffprobe", "SKIP", details={"reason": "No final.mp4 to probe"})
+                record_stage("ffprobe", "SKIP", details={"reason": f"No {video_name} to probe"})
+    
+    if all_passed and ffprobe_results:
+        record_stage("ffprobe", "PASS", {"results": ffprobe_results})
+    summary["ffprobe"] = ffprobe_results
     
     # Finalize
     summary["end_time"] = time.time()
-    summary["final_output"] = str(final_video) if final_video.exists() else None
+    summary["final_output"] = str(out_dir / "final.mp4") if (out_dir / "final.mp4").exists() else None
     # Check if any stage was skipped due to offline mode
     offline_skipped = any(
         stage.get("error", {}).get("error_kind") == "skipped_offline"
