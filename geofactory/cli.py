@@ -450,6 +450,20 @@ def _smoke_headline(topic: str) -> str:
     return " ".join(words[:5]).upper()
 
 
+def commons_asset_paths(records):
+    """Resolve paths for Commons assets already registered by the asset manager."""
+    if not records:
+        raise ValueError("No Commons asset records to allocate")
+    paths = []
+    for record in records:
+        raw_path = record.get("path") if isinstance(record, dict) else None
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            title = record.get("title", "unknown") if isinstance(record, dict) else "unknown"
+            raise ValueError(f"Commons asset record has no path: {title}")
+        paths.append(Path(raw_path).resolve())
+    return paths
+
+
 def validate_smoke_allocations(package: Path, db_records: list[dict], config: FactoryConfig) -> dict[str, list[dict]]:
     """Validate smoke plan files using the PRODUCTION allocation/manifest validation.
     
@@ -955,6 +969,7 @@ def _cmd_smoke(args, config) -> int:
                 )
 
             allocations = {"job_id": actual_job_id, "allocations": {}}
+            registered_assets = []
             
             # Use real Commons asset metadata if available, otherwise use offline mock data
             if commons_assets_data is None or len(commons_assets_data) == 0:
@@ -977,7 +992,6 @@ def _cmd_smoke(args, config) -> int:
                         },
                     ]
                     # Create dummy asset files for registration
-                    registered_assets = []
                     for index, asset_meta in enumerate(commons_assets_data, start=1):
                         dummy_path = out_dir / "assets" / f"dummy_{index}.jpg"
                         dummy_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1004,6 +1018,8 @@ def _cmd_smoke(args, config) -> int:
                         registered_assets.append(dummy_path.resolve())
                 else:
                     raise RuntimeError("No Commons assets available for allocation - commons_assets stage must run first")
+            else:
+                registered_assets = commons_asset_paths(commons_assets_data)
             
             for scene in plan_result.scene_manifest.scenes:
                 candidates = []
