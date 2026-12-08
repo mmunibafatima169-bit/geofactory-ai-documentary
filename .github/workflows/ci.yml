@@ -13,7 +13,7 @@ jobs:
   test:
     name: Python Tests (3.12)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     
     env:
       GEOFACTORY_REQUIRE_DEPS: "1"
@@ -28,20 +28,24 @@ jobs:
           python-version: "3.12"
       
       - name: Install system dependencies
-        timeout-minutes: 11
+        timeout-minutes: 24
         run: |
           set -u
           ok=0
-          for attempt in 1 2 3; do
-            echo "apt attempt $attempt"
+          for attempt in 1 2 3 4; do
+            echo "apt attempt $attempt at $(date +%T)"
             sudo dpkg --configure -a || true
-            if sudo timeout 45 apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 && sudo timeout 150 apt-get install -y --no-install-recommends ffmpeg espeak-ng fonts-dejavu-core -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20; then
-              ok=1
-              break
+            if sudo timeout 60 apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20; then
+              rc=0
+              sudo timeout 300 apt-get install -y --no-install-recommends ffmpeg espeak-ng fonts-dejavu-core -o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 || rc=$?
+              echo "apt install exit code $rc at $(date +%T)"
+              if [ "$rc" = 0 ]; then ok=1; break; fi
+            else
+              echo "apt update failed or timed out"
             fi
             sleep 5
           done
-          if [ "$ok" != 1 ]; then echo "apt failed after 3 attempts"; exit 1; fi
+          if [ "$ok" != 1 ]; then echo "apt failed after 4 attempts"; exit 1; fi
           ffmpeg -version | head -1
           espeak-ng --version | head -1
       
